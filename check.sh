@@ -230,6 +230,31 @@ wait_for docker exec "$database" pg_isready --quiet --host 127.0.0.1
 expect "after a database restart" 202 "$(post steady "$steady" restarted '{}')"
 wait_for settled
 
+# PostgreSQL ends the session of a request whose statement waits for a lock.
+docker exec --detach "$database" psql --username relay --command 'begin; lock table events; select pg_sleep(60)'
+wait_for sql --command "select 1 / count(*) from pg_stat_activity where wait_event = 'PgSleep'"
+post steady "$steady" ended '{}' > "$work/ended" &
+sender=$!
+wait_for sql --command "select 1 / count(*) from pg_stat_activity where wait_event_type = 'Lock' and query ilike '%insert into events%'"
+sql --command "select pg_terminate_backend(pid) from pg_stat_activity where wait_event_type = 'Lock'" >/dev/null
+wait "$sender"
+expect "a request whose session is ended" 503 "$(cat "$work/ended")"
+sql --command "select pg_terminate_backend(pid) from pg_stat_activity where wait_event = 'PgSleep'" >/dev/null
+expect "the sender tries again after that" 202 "$(post steady "$steady" ended '{}')"
+wait_for settled
+
+# PostgreSQL ends a session whose commit waits for a replica that does not
+# exist. The transaction is already committed.
+sql --command "alter system set synchronous_standby_names = 'nobody'" --command 'select pg_reload_conf()' >/dev/null
+admin POST /endpoints '{"name": "unknown"}' > "$work/unknown" &
+owner=$!
+wait_for sql --command "select 1 / count(*) from pg_stat_activity where wait_event = 'SyncRep' and query = 'COMMIT'"
+sql --command "select pg_terminate_backend(pid) from pg_stat_activity where wait_event = 'SyncRep'" >/dev/null
+wait "$owner"
+sql --command "alter system reset synchronous_standby_names" --command 'select pg_reload_conf()' >/dev/null
+expect "an endpoint whose commit is not answered" "500 the endpoint may exist, without a known secret" "$(cat "$work/unknown" - "$work/body" <<< ' ' | tr -d '\n')"
+expect "it exists" 409 "$(admin POST /endpoints '{"name": "unknown"}')"
+
 # A relay that is killed leaves its deliveries to the next one.
 kill -KILL "$relay"
 wait "$relay" 2>/dev/null || true
