@@ -27,9 +27,15 @@ def count(
     deadline = deadline_after(&monotonic_now(), &milliseconds(100)).unwrap()
     minute = wall_now().seconds // 60
     key = f"relay:{minute}:{endpoint}".map_error(RedisError.Allocation)?
-    mut client = cache.acquire(&deadline, cancel)?
-    events = client.increment(&key, 1, &deadline, cancel)?
-    if events == 1:
-        client.expire(&key, &seconds(120), &deadline, cancel)?
-    redis.release(client)?
-    Ok(events)
+    while True:
+        mut client = cache.acquire(&deadline, cancel)?
+        match client.increment(&key, 1, &deadline, cancel):
+            # The server had closed this idle connection; nothing was sent.
+            case Err(RedisError.Stale):
+                pass
+            case _ as counted:
+                events = counted?
+                if events == 1:
+                    client.expire(&key, &seconds(120), &deadline, cancel)?
+                redis.release(client)?
+                return Ok(events)
