@@ -1,0 +1,20 @@
+# Signatures of webhook bodies: "sha256=" and the HMAC-SHA256 in hexadecimal.
+import std.crypto
+import std.encoding
+from std.crypto import CryptoError
+from std.encoding import EncodingError
+
+pub type SignError = AllocError | CryptoError | EncodingError
+
+pub def sign(secret: &[u8], body: &[u8]) -> Result[str, SignError]:
+    tag = std.crypto.hmac_sha256(secret, body)?
+    Ok(("sha256=" + std.encoding.hex_text(&tag)?)?)
+
+# Whether `header` is the signature of `body`. Text that is no signature at
+# all is a wrong one.
+pub def matches(
+    header: &strview,
+    secret: &[u8],
+    body: &[u8]
+) -> Result[bool, SignError]:
+    Ok(std.crypto.equal(header.as_bytes(), sign(secret, body)?.as_bytes()))

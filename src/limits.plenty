@@ -1,0 +1,35 @@
+# Limits how many events an endpoint accepts in a minute, counted in Redis.
+import redis
+from redis import Database, RedisError
+from std.sync import CancellationToken
+from std.time import deadline_after, milliseconds, monotonic_now, seconds, wall_now
+
+# Whether the endpoint may accept another event. Yes if Redis does not answer:
+# losing the limit for a while is better than losing events.
+pub def allowed(
+    cache: Database,
+    endpoint: &strview,
+    per_minute: i64,
+    cancel: &CancellationToken
+) -> bool:
+    match count(cache, endpoint, cancel):
+        case Ok(events):
+            events <= per_minute
+        case Err(_):
+            True
+
+# Counts this event and returns how many there are in the current minute.
+def count(
+    cache: Database,
+    endpoint: &strview,
+    cancel: &CancellationToken
+) -> Result[i64, RedisError]:
+    deadline = deadline_after(&monotonic_now(), &milliseconds(100)).unwrap()
+    minute = wall_now().seconds // 60
+    key = f"relay:{minute}:{endpoint}".map_error(RedisError.Allocation)?
+    mut client = cache.acquire(&deadline, cancel)?
+    events = client.increment(&key, 1, &deadline, cancel)?
+    if events == 1:
+        client.expire(&key, &seconds(120), &deadline, cancel)?
+    redis.release(client)?
+    Ok(events)

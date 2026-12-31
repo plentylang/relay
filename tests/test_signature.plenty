@@ -1,0 +1,25 @@
+import relay.signature
+from relay.signature import SignError
+from std.test import TestError, check
+
+# RFC 4231, test case 2.
+def test_a_known_signature() -> Result[(), SignError | TestError]:
+    signed = relay.signature.sign(b"Jefe", b"what do ya want for nothing?")?
+    check(
+        signed == "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+        "the signature of the RFC"
+    )?
+    check(
+        relay.signature.matches(&signed, b"Jefe", b"what do ya want for nothing?")?,
+        "its own signature"
+    )?
+    Ok(())
+
+def test_other_text_does_not_match() -> Result[(), SignError | TestError]:
+    signed = relay.signature.sign(b"key", b"body")?
+    check(not relay.signature.matches(&signed, b"key", b"bodY")?, "another body")?
+    check(not relay.signature.matches(&signed, b"kez", b"body")?, "another key")?
+    check(not relay.signature.matches("", b"key", b"body")?, "no signature")?
+    check(not relay.signature.matches("sha256=", b"key", b"body")?, "an empty one")?
+    check(not relay.signature.matches(&signed[7:], b"key", b"body")?, "no prefix")?
+    Ok(())

@@ -1,0 +1,337 @@
+# Endpoints, events and deliveries in PostgreSQL.
+import postgres
+from postgres import Client, Database, PgError
+from postgres.values import Value
+from std.bytes import Bytes
+from std.net.pool import Lease
+from std.sync import CancellationToken
+from std.time import Deadline
+from std.uuid import Uuid
+
+# What became of an event that a sender posted.
+pub enum Accepted:
+    New(Uuid)
+    # The same event was accepted before.
+    Repeated(Uuid)
+    # The key belongs to an event with another body.
+    KeyTaken
+
+# One attempt to make: an event, and where to send it.
+@serial
+pub class Job:
+    pub event: str
+    pub target: str
+    # Counts this attempt.
+    pub attempts: i64
+    pub url: str
+    pub content_type: str
+    pub body: Bytes
+    pub secret: Bytes
+
+@serial
+pub class Delivery:
+    pub url: str
+    pub state: str
+    pub attempts: i64
+    pub last_status: Option[i64]
+    pub last_error: Option[str]
+
+# When a failed delivery is tried again. The wait doubles with each attempt.
+@copy
+pub class Retry:
+    pub max_attempts: i64
+    pub first_wait_ms: i64
+
+# A client inside a transaction. Every use of the database starts here, because
+# only a `begin` can always be repeated when the server has closed an idle
+# connection.
+pub def begin(
+    database: Database,
+    deadline: &Deadline,
+    cancel: &CancellationToken
+) -> Result[Client[Lease], PgError]:
+    while True:
+        mut client = database.acquire(deadline, cancel)?
+        match client.begin(postgres.transaction(), deadline, cancel):
+            case Err(PgError.Stale):
+                pass
+            case _ as begun:
+                begun?
+                return Ok(client)
+
+def end(
+    client: Client[Lease],
+    deadline: &Deadline,
+    cancel: &CancellationToken
+) -> Result[(), PgError]:
+    mut done = client
+    done.commit(deadline, cancel)?
+    # The commit stands even if this fails, which only closes the connection.
+    drop(postgres.release(done))
+    Ok(())
+
+# Runs one statement that changes rows, and returns how many.
+def change(
+    database: Database,
+    sql: &strview,
+    values: &[Value],
+    deadline: &Deadline,
+    cancel: &CancellationToken
+) -> Result[u64, PgError]:
+    mut client = begin(database, deadline, cancel)?
+    changed = client.execute(sql, values, deadline, cancel)?
+    end(client, deadline, cancel)?
+    Ok(changed)
+
+# False if the name is taken.
+pub def add_endpoint(
+    database: Database,
+    name: str,
+    secret: Bytes,
+    deadline: &Deadline,
+    cancel: &CancellationToken
+) -> Result[bool, PgError]:
+    values = [Value.Text(name), Value.Blob(secret)].map_error(PgError.Allocation)?
+    Ok(change(
+        database,
+        "insert into endpoints values ($1, $2) on conflict do nothing",
+        &values[:],
+        deadline,
+        cancel
+    )? > 0u64)
+
+# False if there is no such endpoint. Adding a target twice changes nothing.
+pub def add_target(
+    database: Database,
+    endpoint: str,
+    url: str,
+    deadline: &Deadline,
+    cancel: &CancellationToken
+) -> Result[bool, PgError]:
+    values = [Value.Text(endpoint), Value.Text(url)].map_error(PgError.Allocation)?
+    added = change(
+        database,
+        """
+        insert into targets select gen_random_uuid(), name, $2 from endpoints where name = $1
+        on conflict (endpoint, url) do update set url = excluded.url
+        """,
+        &values[:],
+        deadline,
+        cancel
+    )?
+    Ok(added > 0u64)
+
+pub def secret(
+    database: Database,
+    endpoint: str,
+    deadline: &Deadline,
+    cancel: &CancellationToken
+) -> Result[Option[Bytes], PgError]:
+    values = [Value.Text(endpoint)].map_error(PgError.Allocation)?
+    mut client = begin(database, deadline, cancel)?
+    client.query(
+        "select secret from endpoints where name = $1",
+        &values[:],
+        deadline,
+        cancel
+    )?
+    found = Some(client.blob(0)?) if client.next(deadline, cancel)? else Nothing
+    client.finish(deadline, cancel)?
+    end(client, deadline, cancel)?
+    Ok(found)
+
+# Stores an event with one delivery for each target of its endpoint, or
+# nothing. After an error the sender may post it again under the same key.
+pub def accept(
+    database: Database,
+    endpoint: str,
+    key: str,
+    content_type: str,
+    body: Bytes,
+    deadline: &Deadline,
+    cancel: &CancellationToken
+) -> Result[Accepted, PgError]:
+    event = [
+        Value.Text(endpoint),
+        Value.Text(key),
+        Value.Text(content_type),
+        Value.Blob(body)
+    ].map_error(PgError.Allocation)?
+    mut client = begin(database, deadline, cancel)?
+    client.query(
+        """
+        insert into events (id, endpoint, key, content_type, body)
+        values (gen_random_uuid(), $1, $2, $3, $4)
+        on conflict do nothing returning id
+        """,
+        &event[:],
+        deadline,
+        cancel
+    )?
+    added = Some(client.uuid(0)?) if client.next(deadline, cancel)? else Nothing
+    client.finish(deadline, cancel)?
+    accepted = match added:
+        case Some(id):
+            fan_out = [
+                Value.Uuid(copy(&id).map_error(PgError.Allocation)?),
+                Value.Text(endpoint)
+            ].map_error(PgError.Allocation)?
+            client.execute(
+                "insert into deliveries (event, target) select $1, id from targets where endpoint = $2",
+                &fan_out[:],
+                deadline,
+                cancel
+            )?
+            Accepted.New(id)
+        case Nothing:
+            client.query(
+                "select id, content_type = $3 and body = $4 from events where endpoint = $1 and key = $2",
+                &event[:],
+                deadline,
+                cancel
+            )?
+            # The conflict was with this row, and events are never deleted.
+            drop(client.next(deadline, cancel)?)
+            earlier = Accepted.Repeated(client.uuid(0)?) if client.boolean(1)? else Accepted.KeyTaken
+            client.finish(deadline, cancel)?
+            earlier
+    end(client, deadline, cancel)?
+    Ok(accepted)
+
+# The deliveries of an event, or Nothing if there is no such event.
+pub def deliveries(
+    database: Database,
+    event: Uuid,
+    deadline: &Deadline,
+    cancel: &CancellationToken
+) -> Result[Option[list[Delivery]], PgError]:
+    values = [Value.Uuid(event)].map_error(PgError.Allocation)?
+    mut client = begin(database, deadline, cancel)?
+    known = client.execute(
+        "select from events where id = $1",
+        &values[:],
+        deadline,
+        cancel
+    )?
+    found = postgres.collect[
+        Lease,
+        Delivery
+    ](
+        &mut client,
+        """
+        select url, state, attempts, last_status, last_error
+        from deliveries join targets on targets.id = target
+        where event = $1 order by url
+        """,
+        &values[:],
+        1000,
+        deadline,
+        cancel
+    )?
+    end(client, deadline, cancel)?
+    Ok(Some(found) if known > 0u64 else Nothing)
+
+# Takes the delivery that has been due the longest. No other worker gets it for
+# `hold_ms`, which must be longer than an attempt takes.
+pub def take(
+    database: Database,
+    hold_ms: i64,
+    deadline: &Deadline,
+    cancel: &CancellationToken
+) -> Result[Option[Job], PgError]:
+    values = [Value.Integer(hold_ms)].map_error(PgError.Allocation)?
+    mut client = begin(database, deadline, cancel)?
+    mut jobs = postgres.collect[
+        Lease,
+        Job
+    ](
+        &mut client,
+        """
+        update deliveries d
+        set attempts = d.attempts + 1, due_at = now() + $1::int8 * interval '1 ms'
+        from (
+            select event, target from deliveries
+            where state = 'waiting' and due_at <= now()
+            order by due_at limit 1 for update skip locked
+        ) due, events e, targets t, endpoints p
+        where d.event = due.event and d.target = due.target
+            and e.id = d.event and t.id = d.target and p.name = e.endpoint
+        returning d.event::text as event, d.target::text as target, d.attempts,
+            t.url, e.content_type, e.body, p.secret
+        """,
+        &values[:],
+        1,
+        deadline,
+        cancel
+    )?
+    end(client, deadline, cancel)?
+    Ok(jobs.pop())
+
+# Records that the target took the event. The number of attempts tells whether
+# the delivery is still this worker's.
+pub def delivered(
+    database: Database,
+    job: &Job,
+    status: i64,
+    deadline: &Deadline,
+    cancel: &CancellationToken
+) -> Result[(), PgError]:
+    values = [
+        Value.Text(job.event),
+        Value.Text(job.target),
+        Value.Integer(job.attempts),
+        Value.Integer(status)
+    ].map_error(PgError.Allocation)?
+    change(
+        database,
+        """
+        update deliveries set state = 'delivered', last_status = $4, last_error = null
+        where event = $1::text::uuid and target = $2::text::uuid and attempts = $3 and state = 'waiting'
+        """,
+        &values[:],
+        deadline,
+        cancel
+    )?
+    Ok(())
+
+# Records a failed attempt, and when to try again if that may still help.
+pub def failed(
+    database: Database,
+    job: &Job,
+    status: Option[i64],
+    reason: str,
+    retry: Retry,
+    deadline: &Deadline,
+    cancel: &CancellationToken
+) -> Result[(), PgError]:
+    answer = match status:
+        case Some(code):
+            Value.Integer(code)
+        case Nothing:
+            Value.Null
+    values = [
+        Value.Text(job.event),
+        Value.Text(job.target),
+        Value.Integer(job.attempts),
+        answer,
+        Value.Text(reason),
+        Value.Integer(retry.max_attempts),
+        Value.Integer(retry.first_wait_ms)
+    ].map_error(PgError.Allocation)?
+    change(
+        database,
+        """
+        update deliveries
+        set state = case when attempts >= $6::int8 then 'dead' else 'waiting' end,
+            -- At most an hour, and up to half less so that many failures at
+            -- once do not all come back at once.
+            due_at = now() + least(3600000, $7::int8 * power(2, least(attempts - 1, 30)))
+                * (0.5 + random() / 2) * interval '1 ms',
+            last_status = $4, last_error = $5
+        where event = $1::text::uuid and target = $2::text::uuid and attempts = $3 and state = 'waiting'
+        """,
+        &values[:],
+        deadline,
+        cancel
+    )?
+    Ok(())

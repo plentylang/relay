@@ -1,0 +1,1 @@
+# Lets the tests import modules of this service, such as `relay.signature`.

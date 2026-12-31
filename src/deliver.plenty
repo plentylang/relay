@@ -1,0 +1,115 @@
+# Sends stored events to their targets.
+import std.bytes
+import std.crypto
+import std.encoding
+import std.http.client
+import std.io
+import std.log
+import store
+import signature
+from postgres import Database
+from std.http.client import Client, ClientError, Plain, TcpConnector
+from std.log import Clock, Level, LogError
+from std.sync import CancellationToken
+from std.time import Deadline, deadline_after, monotonic_now, seconds
+from store import Job, Retry
+
+# An attempt ends well within the time that `take` holds the delivery, so no
+# other worker starts on it meanwhile.
+const attempt_seconds: u32 = 10u32
+
+const hold_ms: i64 = 60000
+
+pub type WorkerError = AllocError | ClientError | LogError
+
+def within(count: u32) -> Deadline:
+    deadline_after(&monotonic_now(), &seconds(count)).unwrap()
+
+# Delivers what is due until `stop`, then finishes the attempt in hand. An error
+# here cancels `stop`: a relay that accepts events without delivering them would
+# look healthy.
+pub def work(
+    database: Database,
+    retry: Retry,
+    stop: CancellationToken
+) -> Result[(), WorkerError]:
+    with stop.cancel_on_exit():
+        mut options = std.http.client.config()?
+        # A redirect would send the event somewhere that nobody configured.
+        options.redirects = 0
+        client = std.http.client.client(options)?
+        mut log = std.log.logger(
+            std.log.text_sink(std.io.stderr(), 4096)?,
+            Level.Info,
+            Clock.Wall
+        )
+        never = CancellationToken()?
+        while not stop.is_cancelled():
+            match store.take(database, hold_ms, &within(5), &stop):
+                case Ok(Some(job)):
+                    recorded = match attempt(&client, &job, &never):
+                        case Ok(code):
+                            if code >= 200 and code < 300:
+                                store.delivered(
+                                    database,
+                                    &job,
+                                    code,
+                                    &within(5),
+                                    &never
+                                )
+                            else:
+                                reason = f"status {code}"?
+                                store.failed(
+                                    database,
+                                    &job,
+                                    Some(code),
+                                    reason,
+                                    retry,
+                                    &within(5),
+                                    &never
+                                )
+                        case Err(error):
+                            reason = f"{error}"?
+                            store.failed(
+                                database,
+                                &job,
+                                Nothing,
+                                reason,
+                                retry,
+                                &within(5),
+                                &never
+                            )
+                    # Without a record the delivery is made again after `hold_ms`.
+                    if Err(error) = recorded:
+                        log.error(
+                            "attempt not recorded",
+                            [
+                                std.log.text("event", job.event),
+                                std.log.text("reason", f"{error}"?)
+                            ]?
+                        )?
+                case Ok(Nothing):
+                    stop.wait_timeout_ms(200)
+                case Err(error):
+                    if not stop.is_cancelled():
+                        log.error(
+                            "no work from the database",
+                            [std.log.text("reason", f"{error}"?)]?
+                        )?
+                        stop.wait_timeout_ms(1000)
+    Ok(())
+
+type AttemptError = AllocError | std.bytes.BytesError | ClientError | std.crypto.CryptoError | std.encoding.EncodingError
+
+# Posts the event and returns the status of the answer.
+def attempt(
+    client: &Client[Plain, TcpConnector],
+    job: &Job,
+    cancel: &CancellationToken
+) -> Result[i64, AttemptError]:
+    mut post = std.http.client.request("POST", &job.url)?
+    post.add("Content-Type", job.content_type)?
+    post.add("Relay-Event", job.event)?
+    post.add("Relay-Signature", signature.sign(&job.secret, &job.body)?)?
+    post.body = std.bytes.from_bytes(&job.body)?
+    Ok(client.fetch(post, &within(attempt_seconds), cancel)?.status)

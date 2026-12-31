@@ -1,0 +1,96 @@
+# A webhook relay. It accepts signed events over HTTP, stores them, and sends
+# each one to every target of its endpoint until the target takes it.
+import deliver
+import postgres
+import redis
+import std.bytes
+import std.env
+import std.net
+import std.ready
+import std.signal
+from deliver import WorkerError
+from intake import Intake
+from postgres import PgError
+from redis import RedisError
+from std.actor.http.server import ServerError, config, serve_with_parallel
+from std.sync import CancellationToken
+from std.time import deadline_after, monotonic_now, seconds
+from store import Retry
+
+@copy
+enum SetupError:
+    # RELAY_ADMIN_TOKEN is not set or too short to be a secret.
+    NoAdminToken
+
+type MainError = (AllocError | IoError | ParseError | PoolError | FutureError | SpawnError[()] | SubmitError[()] | SetupError | WorkerError | std.net.NetError | std.signal.SignalError | std.ready.WaitError | ServerError | PgError | RedisError)
+
+def number[N](name: &str, default: N) -> Result[N, IoError | ParseError]:
+    match std.env.get(name)?:
+        case Some(text):
+            Ok(N.parse(&text)?)
+        case Nothing:
+            Ok(default)
+
+def main() -> Result[(), MainError]:
+    signals = std.signal.listen()?
+    stop = CancellationToken()?
+    token = std.env.get("RELAY_ADMIN_TOKEN")?.unwrap_or("")
+    if token.byte_len() < 16:
+        return Err(SetupError.NoAdminToken)
+    mut settings = postgres.settings("relay", "relay")
+    settings.password = std.env.get("RELAY_DATABASE_PASSWORD")?
+    mut database = postgres.open_pool(
+        std.env.get("RELAY_DATABASE_HOST")?.unwrap_or("127.0.0.1"),
+        number("RELAY_DATABASE_PORT", 5432u16)?,
+        Nothing,
+        settings,
+        postgres.pool_limits()
+    )?
+    mut cache = redis.open_pool(
+        std.env.get("RELAY_REDIS_HOST")?.unwrap_or("127.0.0.1"),
+        number("RELAY_REDIS_PORT", 6379u16)?,
+        Nothing,
+        redis.settings(),
+        redis.pool_limits()
+    )?
+    retry = Retry(
+        number("RELAY_MAX_ATTEMPTS", 10)?,
+        number("RELAY_FIRST_WAIT_MS", 1000)?
+    )
+    intake = Intake(
+        database.database(),
+        cache.database(),
+        std.bytes.from_text(&token)?,
+        number("RELAY_EVENTS_PER_MINUTE", 600)?
+    )
+    listener = std.net.listen(
+        &std.net.loopback_v4(number("RELAY_PORT", 8080u16)?),
+        128
+    )?
+    with spawn(
+        std.signal.cancel_on,
+        signals,
+        stop.share()
+    ).drop_job()? as watcher, stop.cancel_on_exit(), ThreadPoolExecutor(
+        4,
+        4
+    )? as pool, stop.cancel_on_exit():
+        mut workers: list[Future[Result[(), WorkerError]]] = []?
+        for _ in range(4):
+            workers.append(pool.submit(
+                deliver.work,
+                database.database(),
+                retry,
+                stop.share()
+            ).drop_job()?)?
+        served = serve_with_parallel(listener, Nothing, intake, &config(), &stop, 4)
+        stop.cancel()
+        drop(watcher.join()?)
+        for worker in workers:
+            worker.result()??
+        print("requests:", served?.requests)?
+    deadline = deadline_after(&monotonic_now(), &seconds(1)).unwrap()
+    never = CancellationToken()?
+    database.close(&deadline, &never)?
+    cache.close(&deadline, &never)?
+    Ok(())

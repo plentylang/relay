@@ -1,0 +1,308 @@
+# The HTTP interface: senders post events, and the owner of the relay manages
+# endpoints and looks at deliveries.
+import limits
+import postgres
+import redis
+import signature
+import std.bytes
+import std.crypto
+import std.encoding
+import std.http
+import std.http.routes
+import std.json
+import std.secrets
+import std.url
+import std.uuid
+import store
+from postgres import PgError
+from std.actor.http.server import Request, Response, ServerError
+from std.bytes import Bytes
+from std.http.routes import Match, Routes
+from std.json import JsonError
+from std.serial import SerialError
+from std.sync import CancellationToken
+from std.time import Deadline, deadline_after, monotonic_now, seconds
+from store import Accepted, Delivery
+
+type HandlerError = (AllocError | std.bytes.BytesError | std.crypto.CryptoError | std.encoding.EncodingError | std.http.HttpError | std.http.routes.RouteError | std.secrets.SecretsError | SerialError[JsonError] | ServerError | PgError)
+
+@copy
+pub enum Page:
+    Post
+    AddEndpoint
+    AddTarget
+    ShowEvent
+
+@serial
+class NewEndpoint:
+    name: str
+
+@serial
+class EndpointSecret:
+    name: str
+    # In hexadecimal. The key of the signatures is the bytes it stands for.
+    secret: str
+
+@serial
+class NewTarget:
+    url: str
+
+@serial
+class Receipt:
+    event: str
+
+@serial
+class EventStatus:
+    event: str
+    deliveries: list[Delivery]
+
+# What all handlers share.
+pub class Intake:
+    pub database: postgres.Database
+    pub cache: redis.Database
+    pub admin_token: Bytes
+    pub events_per_minute: i64
+
+    def copied(self) -> Result[Intake, AllocError]:
+        Ok(Intake(
+            self.database,
+            self.cache,
+            std.bytes.from_bytes(&self.admin_token)?,
+            self.events_per_minute
+        ))
+
+    pub def create(self) -> Result[Handler, AllocError | std.http.routes.RouteError]:
+        mut table = std.http.routes.routes[Page]()?
+        table.add("POST", "/hooks/{endpoint}", Page.Post)?
+        table.add("POST", "/endpoints", Page.AddEndpoint)?
+        table.add("POST", "/endpoints/{endpoint}/targets", Page.AddTarget)?
+        table.add("GET", "/events/{id}", Page.ShowEvent)?
+        Ok(Handler(self.copied()?, table))
+
+    pub def duplicate(self) -> Result[Intake, AllocError]:
+        self.copied()
+
+pub class Handler:
+    shared: Intake
+    table: Routes[Page]
+
+    pub def handle(
+        self: &mut Handler,
+        request: Request,
+        response: &mut Response
+    ) -> Result[(), HandlerError]:
+        match self.table.find(request.head.method, request.target.path)?:
+            case Match.Found(index, captures):
+                match std.http.routes.decode_captures(&captures):
+                    case Ok(decoded):
+                        page = *self.table.route(index)
+                        match self.answer(
+                            page,
+                            decoded.get(0).unwrap_or(""),
+                            &request,
+                            response
+                        ):
+                            case Err(error):
+                                refuse(error, response)
+                            case _ as answered:
+                                answered
+                    case Err(_):
+                        text(response, 400, "bad path\n")
+            case Match.NotFound:
+                text(response, 404, "not found\n")
+            case Match.MethodNotAllowed(allow):
+                mut head = std.http.response(405, "Method Not Allowed")?
+                head.add("Allow", allow)?
+                response.respond(head, b"")?
+                Ok(())
+
+    def answer(
+        self,
+        page: Page,
+        name: str,
+        request: &Request,
+        response: &mut Response
+    ) -> Result[(), HandlerError]:
+        gone = response.disconnected()?
+        deadline = deadline_after(&monotonic_now(), &seconds(5)).unwrap()
+        if page == Page.Post:
+            return self.post(name, request, response, &deadline, &gone)
+        if not self.is_admin(request):
+            return text(response, 401, "unauthorized\n")
+        match page:
+            case Page.AddEndpoint:
+                self.add_endpoint(request, response, &deadline, &gone)
+            case Page.AddTarget:
+                self.add_target(name, request, response, &deadline, &gone)
+            case _:
+                self.show_event(name, response, &deadline, &gone)
+
+    def is_admin(self, request: &Request) -> bool:
+        match std.http.find(&request.head.headers, "Authorization"):
+            case Some(header):
+                header.value.startswith("Bearer ") and std.crypto.equal(
+                    &header.value.as_bytes()[7:],
+                    &self.shared.admin_token
+                )
+            case Nothing:
+                False
+
+    def post(
+        self,
+        endpoint: str,
+        request: &Request,
+        response: &mut Response,
+        deadline: &Deadline,
+        cancel: &CancellationToken
+    ) -> Result[(), HandlerError]:
+        headers = &request.head.headers
+        # An unknown endpoint gets the same answer as a wrong signature, so
+        # that nobody can find out the names of endpoints.
+        genuine = match store.secret(self.shared.database, endpoint, deadline, cancel)?:
+            case Some(secret):
+                match std.http.find(headers, "Relay-Signature"):
+                    case Some(header):
+                        signature.matches(header.value, &secret, &request.body)?
+                    case Nothing:
+                        False
+            case Nothing:
+                False
+        if not genuine:
+            return text(response, 401, "wrong signature\n")
+        key = header_or(headers, "Idempotency-Key", "")
+        if key.byte_len() == 0 or key.byte_len() > 200:
+            return text(
+                response,
+                400,
+                "an Idempotency-Key of 1 to 200 bytes is required\n"
+            )
+        if not limits.allowed(
+            self.shared.cache,
+            endpoint,
+            self.shared.events_per_minute,
+            cancel
+        ):
+            return text(response, 429, "too many events\n")
+        content_type = header_or(headers, "Content-Type", "application/octet-stream")
+        match store.accept(
+            self.shared.database,
+            endpoint,
+            key,
+            content_type,
+            std.bytes.from_bytes(&request.body)?,
+            deadline,
+            cancel
+        )?:
+            case Accepted.New(id):
+                json(response, 202, &Receipt(id.to_string()?))
+            case Accepted.Repeated(id):
+                json(response, 200, &Receipt(id.to_string()?))
+            case Accepted.KeyTaken:
+                text(response, 409, "another event has this Idempotency-Key\n")
+
+    def add_endpoint(
+        self,
+        request: &Request,
+        response: &mut Response,
+        deadline: &Deadline,
+        cancel: &CancellationToken
+    ) -> Result[(), HandlerError]:
+        match std.json.load[NewEndpoint](&request.body, &std.json.codec_options()):
+            case Ok(wanted):
+                if wanted.name.byte_len() == 0 or wanted.name.byte_len() > 100:
+                    return text(response, 400, "a name has 1 to 100 bytes\n")
+                secret = std.secrets.os_now().token_bytes(32)?
+                shown = std.encoding.hex_text(&secret)?
+                if store.add_endpoint(
+                    self.shared.database,
+                    wanted.name,
+                    secret,
+                    deadline,
+                    cancel
+                )?:
+                    json(response, 201, &EndpointSecret(wanted.name, shown))
+                else:
+                    text(response, 409, "the name is taken\n")
+            case Err(_):
+                text(response, 400, "expected {\"name\": …}\n")
+
+    def add_target(
+        self,
+        endpoint: str,
+        request: &Request,
+        response: &mut Response,
+        deadline: &Deadline,
+        cancel: &CancellationToken
+    ) -> Result[(), HandlerError]:
+        match std.json.load[NewTarget](&request.body, &std.json.codec_options()):
+            case Ok(wanted):
+                if not wanted.url.startswith("http://") or std.url.parse(
+                    &wanted.url,
+                    2000
+                ).is_err():
+                    return text(response, 400, "expected an http URL\n")
+                if store.add_target(
+                    self.shared.database,
+                    endpoint,
+                    wanted.url,
+                    deadline,
+                    cancel
+                )?:
+                    text(response, 201, "added\n")
+                else:
+                    text(response, 404, "no such endpoint\n")
+            case Err(_):
+                text(response, 400, "expected {\"url\": …}\n")
+
+    def show_event(
+        self,
+        id: str,
+        response: &mut Response,
+        deadline: &Deadline,
+        cancel: &CancellationToken
+    ) -> Result[(), HandlerError]:
+        if Ok(event) = std.uuid.parse(id):
+            if Some(found) = store.deliveries(
+                self.shared.database,
+                event,
+                deadline,
+                cancel
+            )?:
+                return json(response, 200, &EventStatus(id, found))
+        text(response, 404, "no such event\n")
+
+def text(
+    response: &mut Response,
+    status: i64,
+    body: &strview
+) -> Result[(), HandlerError]:
+    response.send_text(status, body)?
+    Ok(())
+
+def json[T](
+    response: &mut Response,
+    status: i64,
+    value: &T
+) -> Result[(), HandlerError]:
+    body = std.json.dump(value, &std.json.limits())?
+    response.send(status, "application/json", &body)?
+    Ok(())
+
+def header_or(headers: &[std.http.Header], name: &strview, default: str) -> str:
+    match std.http.find(headers, name):
+        case Some(header):
+            header.value
+        case Nothing:
+            default
+
+# The answer to a request that failed on the way. PostgreSQL refusing a
+# statement is a mistake in this program, so the server answers 500. When it is
+# busy, unreachable or slow, the client may try again.
+def refuse(error: HandlerError, response: &mut Response) -> Result[(), HandlerError]:
+    match error:
+        case PgError.Server(mistake):
+            Err(PgError.Server(mistake))
+        case unavailable: PgError:
+            text(response, 503, "try again later\n")
+        case _ as other:
+            Err(other)

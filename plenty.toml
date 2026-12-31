@@ -1,0 +1,9 @@
+manifest-version = 1
+
+[package]
+name = "relay"
+version = "0.1.0"
+
+[dependencies]
+postgres = { path = "../postgres" }
+redis = { path = "../redis" }
