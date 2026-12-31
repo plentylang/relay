@@ -66,22 +66,41 @@ def change(
     end(client, deadline, cancel)?
     Ok(changed)
 
-# False if the name is taken.
+@copy
+pub enum Added:
+    Yes
+    NameTaken
+    # The connection was lost during the commit, or the commit took too long.
+    Unknown
+
 pub def add_endpoint(
     database: Database,
     name: str,
     secret: Bytes,
     deadline: &Deadline,
     cancel: &CancellationToken
-) -> Result[bool, PgError]:
+) -> Result[Added, PgError]:
     values = [Value.Text(name), Value.Blob(secret)].map_error(PgError.Allocation)?
-    Ok(change(
-        database,
+    mut client = database.begin(postgres.transaction(), deadline, cancel)?
+    added = client.execute(
         "insert into endpoints values ($1, $2) on conflict do nothing",
         &values[:],
         deadline,
         cancel
-    )? > 0u64)
+    )?
+    if added == 0u64:
+        end(client, deadline, cancel)?
+        return Ok(Added.NameTaken)
+    match client.commit(deadline, cancel):
+        case Ok(_):
+            drop(postgres.release(client))
+            Ok(Added.Yes)
+        case Err(error):
+            # A client that is still usable has the server's answer: nothing was
+            # added. Otherwise the server may have committed it.
+            if client.is_usable():
+                return Err(error)
+            Ok(Added.Unknown)
 
 # False if there is no such endpoint. Adding a target twice changes nothing.
 pub def add_target(

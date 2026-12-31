@@ -51,6 +51,9 @@ way, and `Relay-Event`, the id.
   twice if the relay stops between the answer and recording it, so targets
   should remember `Relay-Event`.
 - A delivery whose relay was killed is tried again after 60 seconds.
+- If PostgreSQL is lost or too slow while it adds an endpoint, the answer is
+  500. The endpoint may then exist, but nobody knows its secret. Use another
+  name.
 - Several relays can share one database.
 - Without Redis, events are accepted without a limit. Without PostgreSQL,
   senders get 503 and should try again.

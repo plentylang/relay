@@ -22,7 +22,7 @@ from std.json import JsonError
 from std.serial import SerialError
 from std.sync import CancellationToken
 from std.time import Deadline, deadline_after, monotonic_now, seconds
-from store import Accepted, Delivery
+from store import Accepted, Added, Delivery
 
 type HandlerError = (AllocError | std.bytes.BytesError | std.crypto.CryptoError | std.encoding.EncodingError | std.http.HttpError | std.http.routes.RouteError | std.secrets.SecretsError | SerialError[JsonError] | ServerError | PgError)
 
@@ -213,16 +213,25 @@ pub class Handler:
                     return text(response, 400, "a name has 1 to 100 bytes\n")
                 secret = std.secrets.os_now().token_bytes(32)?
                 shown = std.encoding.hex_text(&secret)?
-                if store.add_endpoint(
+                match store.add_endpoint(
                     self.shared.database,
                     wanted.name,
                     secret,
                     deadline,
                     cancel
                 )?:
-                    json(response, 201, &EndpointSecret(wanted.name, shown))
-                else:
-                    text(response, 409, "the name is taken\n")
+                    case Added.Yes:
+                        json(response, 201, &EndpointSecret(wanted.name, shown))
+                    case Added.NameTaken:
+                        text(response, 409, "the name is taken\n")
+                    # Trying again may find the name taken, and nobody would
+                    # know its secret.
+                    case Added.Unknown:
+                        text(
+                            response,
+                            500,
+                            "the endpoint may exist, without a known secret\n"
+                        )
             case Err(_):
                 text(response, 400, "expected {\"name\": …}\n")
 
@@ -295,14 +304,17 @@ def header_or(headers: &[std.http.Header], name: &strview, default: str) -> str:
         case Nothing:
             default
 
-# The answer to a request that failed on the way. PostgreSQL refusing a
-# statement is a mistake in this program, so the server answers 500. When it is
-# busy, unreachable or slow, the client may try again.
+# The answer to a request that failed on the way. The client may try again when
+# PostgreSQL is busy, unreachable, restarting or slow. That is safe even if the
+# request was carried out: repeating it stores nothing twice.
 def refuse(error: HandlerError, response: &mut Response) -> Result[(), HandlerError]:
     match error:
-        case PgError.Server(mistake):
-            Err(PgError.Server(mistake))
-        case unavailable: PgError:
+        case PgError.Pool(_) | PgError.Transport(_) | PgError.Stale:
             text(response, 503, "try again later\n")
+        case PgError.Server(answer):
+            if not answer.is_transient():
+                return Err(PgError.Server(answer))
+            text(response, 503, "try again later\n")
+        # A mistake in this program or its settings. The server answers 500.
         case _ as other:
             Err(other)
