@@ -42,23 +42,6 @@ pub class Retry:
     pub max_attempts: i64
     pub first_wait_ms: i64
 
-# A client inside a transaction. Every use of the database starts here, because
-# only a `begin` can always be repeated when the server has closed an idle
-# connection.
-pub def begin(
-    database: Database,
-    deadline: &Deadline,
-    cancel: &CancellationToken
-) -> Result[Client[Lease], PgError]:
-    while True:
-        mut client = database.acquire(deadline, cancel)?
-        match client.begin(postgres.transaction(), deadline, cancel):
-            case Err(PgError.Stale):
-                pass
-            case _ as begun:
-                begun?
-                return Ok(client)
-
 def end(
     client: Client[Lease],
     deadline: &Deadline,
@@ -78,7 +61,7 @@ def change(
     deadline: &Deadline,
     cancel: &CancellationToken
 ) -> Result[u64, PgError]:
-    mut client = begin(database, deadline, cancel)?
+    mut client = database.begin(postgres.transaction(), deadline, cancel)?
     changed = client.execute(sql, values, deadline, cancel)?
     end(client, deadline, cancel)?
     Ok(changed)
@@ -128,7 +111,7 @@ pub def secret(
     cancel: &CancellationToken
 ) -> Result[Option[Bytes], PgError]:
     values = [Value.Text(endpoint)].map_error(PgError.Allocation)?
-    mut client = begin(database, deadline, cancel)?
+    mut client = database.begin(postgres.transaction(), deadline, cancel)?
     client.query(
         "select secret from endpoints where name = $1",
         &values[:],
@@ -157,7 +140,7 @@ pub def accept(
         Value.Text(content_type),
         Value.Blob(body)
     ].map_error(PgError.Allocation)?
-    mut client = begin(database, deadline, cancel)?
+    mut client = database.begin(postgres.transaction(), deadline, cancel)?
     client.query(
         """
         insert into events (id, endpoint, key, content_type, body)
@@ -206,7 +189,7 @@ pub def deliveries(
     cancel: &CancellationToken
 ) -> Result[Option[list[Delivery]], PgError]:
     values = [Value.Uuid(event)].map_error(PgError.Allocation)?
-    mut client = begin(database, deadline, cancel)?
+    mut client = database.begin(postgres.transaction(), deadline, cancel)?
     known = client.execute(
         "select from events where id = $1",
         &values[:],
@@ -240,7 +223,7 @@ pub def take(
     cancel: &CancellationToken
 ) -> Result[Option[Job], PgError]:
     values = [Value.Integer(hold_ms)].map_error(PgError.Allocation)?
-    mut client = begin(database, deadline, cancel)?
+    mut client = database.begin(postgres.transaction(), deadline, cancel)?
     mut jobs = postgres.collect[
         Lease,
         Job
