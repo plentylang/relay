@@ -1,14 +1,30 @@
 # relay
 
-A webhook relay, written in [Plenty](https://github.com/cjrh/plenty). It accepts
-signed events over HTTP, stores them in PostgreSQL, and posts each one to every
-target of its endpoint until the target answers with a 2xx status. Redis counts
-events for a limit per endpoint and minute.
+A webhook relay, written in [Plenty](https://github.com/plentylang/plenty). It
+accepts signed events over HTTP, stores them in PostgreSQL, and posts each one
+to every target of its endpoint until the target answers with a 2xx status.
+Redis counts events for a limit per endpoint and minute.
 
 It is a trial of Plenty's actor HTTP server with the
-[`postgres`](../postgres) and [`redis`](../redis) packages in one service.
+[`postgres`](https://github.com/plentylang/postgres) and
+[`redis`](https://github.com/plentylang/redis) packages in one service.
 
 ## Run it
+
+The relay finds the two packages in checkouts beside its own:
+
+```sh
+git clone https://github.com/plentylang/postgres.git
+git clone https://github.com/plentylang/redis.git
+git clone https://github.com/plentylang/relay.git
+cd relay
+```
+
+It needs parts of `std` that Plenty 0.9.20 does not have. Until the release
+that does, build the compiler from a revision of Plenty that contains
+`stdlib/std/net/transport.plenty` and `stdlib/std/net/pool.plenty`.
+
+With PostgreSQL and Redis running, create the tables and start the relay:
 
 ```sh
 psql --username relay < schema.sql
@@ -72,5 +88,7 @@ way, and `Relay-Event`, the id.
 PostgreSQL and Redis in Docker and a target server that fails on purpose, and
 stops, pauses, restarts and kills the parts.
 
-There is no `plenty.lock` yet, because the packages this needs have not been
-released. They need a Plenty compiler newer than 0.9.20.
+## Licence
+
+Either of the [MIT licence](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.

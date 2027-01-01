@@ -3,7 +3,11 @@ manifest-version = 1
 [package]
 name = "relay"
 version = "0.1.0"
+description = "Webhook relay: takes signed events over HTTP, stores them in PostgreSQL and delivers them to every target"
+license = "MIT OR Apache-2.0"
+plenty-version = "0.9.20"
 
+# Checkouts beside this one, until postgres and redis have released versions.
 [dependencies]
 postgres = { path = "../postgres" }
 redis = { path = "../redis" }
